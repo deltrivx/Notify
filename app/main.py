@@ -10,8 +10,10 @@
 from __future__ import annotations
 
 import base64
+import html as _html
 import json
 import os
+import re as _re
 import threading
 import time
 import urllib.parse
@@ -40,7 +42,7 @@ PANEL_PASS = os.environ.get("PANEL_PASS", "")
 
 # 免认证路径：健康检查、企微回调（自身有签名/AES 校验）、中转推送（自身有 relay token）
 _AUTH_EXEMPT_PATHS = {"/health", "/notify"}
-_AUTH_EXEMPT_PREFIXES = ("/cb/",)
+_AUTH_EXEMPT_PREFIXES = ("/cb/", "/bot")
 
 
 def auth_enabled() -> bool:
@@ -603,7 +605,159 @@ async def wecom_callback_message(app_name: str, request: Request):
     return PlainTextResponse("success")
 
 
+# ── Telegram Bot API 兼容层（3X-UI 通知 → 企业微信）────────────────────────
+# 3X-UI 只支持 Telegram 机器人与 Discord/SMTP，没有通用 webhook。
+# 这里实现 Bot API 的最小兼容子集，把 3X-UI 的 tgBotAPIServer 指向本服务，
+# 通知即可落地到企业微信自建应用。
+_TG_METHODS_NOOP = {
+    "setMyCommands",
+    "deleteMyCommands",
+    "setWebhook",
+    "deleteWebhook",
+    "getWebhookInfo",
+    "setChatMenuButton",
+    "getChat",
+}
+
+
+def _tg_strip_html(text: str) -> str:
+    """把 Telegram 的 HTML 富文本转成企微纯文本。"""
+    if not text:
+        return ""
+    s = _re.sub(r"(?i)<br\s*/?>", "\n", text)
+    s = _re.sub(r"(?i)</(p|div|pre|li)>", "\n", s)
+    s = _re.sub(r"<[^>]+>", "", s)
+    s = _html.unescape(s)
+    return s.strip()
+
+
+def _tg_resolve_app(token: str) -> tuple[str, dict, dict]:
+    """按 bot token 选择企微应用配置。
+
+    约定：token 形如 `<数字>:<35 位随机串>`（Telegram 令牌格式），
+    前缀数字用于匹配应用的 agentid；也可用 global.wecom.bot_apps 显式映射
+    （键为 agentid 或完整 token，值为应用名）。
+    """
+    agent_id = token.split(":", 1)[0] if ":" in token else token
+    wecom = (cfg().get("global", {}) or {}).get("wecom", {}) or {}
+    apps = wecom.get("apps", {}) or {}
+    mapping = wecom.get("bot_apps", {}) or {}
+    name = str(mapping.get(agent_id) or mapping.get(token) or "")
+    if name in apps:
+        return name, apps[name], wecom
+    for app_name, conf in apps.items():
+        if str((conf or {}).get("agentid", "")).strip() == agent_id:
+            return app_name, conf, wecom
+    fallback = str(wecom.get("bot_fallback_app") or "baota")
+    return fallback, apps.get(fallback, {}), wecom
+
+
+@app.api_route("/bot{token}/{method}", methods=["GET", "POST"])
+async def telegram_bot_api(token: str, method: str, request: Request):
+    """Telegram Bot API 兼容端点（只需支持 3X-UI 用到的方法）。"""
+    if method == "getMe":
+        digits = token.split(":", 1)[0]
+        try:
+            bot_id = int(digits)
+        except Exception:  # noqa: BLE001
+            bot_id = 1
+        return {
+            "ok": True,
+            "result": {
+                "id": bot_id,
+                "is_bot": True,
+                "first_name": "Notify",
+                "username": "notify_bot",
+                "can_join_groups": False,
+                "can_read_all_group_messages": False,
+                "supports_inline_queries": False,
+            },
+        }
+
+    payload = await _json_or_form(request)
+
+    if method == "getUpdates":
+        # 不接收入站指令，但要按长轮询语义挂住，避免 3X-UI 侧空转。
+        import asyncio
+
+        try:
+            wait = int(str(payload.get("timeout") or request.query_params.get("timeout") or 0))
+        except Exception:  # noqa: BLE001
+            wait = 0
+        await asyncio.sleep(min(max(wait, 0), 25) or 2)
+        return {"ok": True, "result": []}
+
+    if method in _TG_METHODS_NOOP:
+        return {"ok": True, "result": True}
+
+    if method != "sendMessage":
+        return {"ok": True, "result": True}
+
+    chat_id = str(payload.get("chat_id") or "").strip()
+    text = _tg_strip_html(str(payload.get("text") or ""))
+    if not text:
+        return {"ok": False, "error_code": 400, "description": "message text is empty"}
+
+    app_name, app_conf, wecom = _tg_resolve_app(token)
+    g = cfg().get("global", {}) or {}
+    corpid = g.get("wecom_corpid") or app_conf.get("corpid", "")
+    secret = app_conf.get("secret", "")
+    proxy = wecom.get("proxy", "")
+    to_user = str(app_conf.get("admins") or "@all").strip()
+    try:
+        agentid = int(str(app_conf.get("agentid") or 0))
+    except Exception:  # noqa: BLE001
+        agentid = 0
+
+    # 应用未配齐（如 AgentId 待补）时回落到可用的应用，保证通知不丢
+    if not (secret and agentid):
+        fb = str(wecom.get("bot_fallback_app") or "baota")
+        fb_conf = (wecom.get("apps", {}) or {}).get(fb, {}) or {}
+        if fb_conf.get("secret") and fb_conf.get("agentid"):
+            app_name, app_conf = fb, fb_conf
+            secret = fb_conf.get("secret", "")
+            try:
+                agentid = int(str(fb_conf.get("agentid") or 0))
+            except Exception:  # noqa: BLE001
+                agentid = 0
+            to_user = str(fb_conf.get("admins") or to_user or "@all").strip()
+
+    if not (corpid and secret and agentid):
+        return {"ok": False, "error_code": 500, "description": "企业微信应用未配置完整"}
+
+    try:
+        res = await send_wecom_text(corpid, secret, agentid, to_user, text, proxy)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[notify] tg->wecom 推送异常: {exc}", flush=True)
+        return {"ok": False, "error_code": 502, "description": f"推送企业微信失败: {exc}"}
+
+    ok = res.get("errcode") == 0
+    print(f"[notify] tg->wecom app={app_name} chat={chat_id} ok={ok} resp={res}", flush=True)
+    if not ok:
+        return {
+            "ok": False,
+            "error_code": 500,
+            "description": str(res.get("errmsg") or res),
+        }
+
+    try:
+        chat_num = int(chat_id)
+    except Exception:  # noqa: BLE001
+        chat_num = 0
+    return {
+        "ok": True,
+        "result": {
+            "message_id": int(time.time()) % 1000000,
+            "date": int(time.time()),
+            "text": text,
+            "chat": {"id": chat_num, "type": "private"},
+            "from": {"id": 1, "is_bot": True, "first_name": "Notify", "username": "notify_bot"},
+        },
+    }
+
+
 @app.post("/notify")
+
 async def api_notify(request: Request):
     """接收通知请求。
     1. 若指定 app / target 指定了某个企微应用，直接推送到企微（支持 3X-UI 或 VPS 告警直推）；
