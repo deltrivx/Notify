@@ -631,6 +631,62 @@ def _tg_strip_html(text: str) -> str:
     return s.strip()
 
 
+_TG_REPORT_HINTS = ("Scheduled Reports", "System Load", "3X-UI Version", "Xray Version", "Uptime")
+
+_TG_LABELS = (
+    ("Scheduled Reports:", "定时报告："),
+    ("Exhausted Inbounds count:", "流量耗尽的入站数量："),
+    ("Exhausted Clients count:", "流量耗尽的客户端数量："),
+    ("Date&Time:", "日期时间："),
+    ("3X-UI Version:", "3X-UI 版本："),
+    ("Xray Version:", "Xray 版本："),
+    ("System Load:", "系统负载："),
+    ("Online Clients:", "在线客户端："),
+    ("Deplete Soon:", "即将耗尽："),
+    ("Refreshed On:", "刷新时间："),
+    ("Uptime:", "运行时长："),
+    ("Host:", "主机："),
+    ("IPv4:", "IPv4 地址："),
+    ("IPv6:", "IPv6 地址："),
+    ("RAM:", "内存："),
+    ("Traffic:", "流量："),
+    ("Status:", "状态："),
+    ("Disabled:", "已禁用："),
+    ("TCP:", "TCP 连接："),
+    ("UDP:", "UDP 连接："),
+)
+
+_TG_WORDS = (
+    (r"@daily\b", "每日"),
+    (r"@weekly\b", "每周"),
+    (r"@monthly\b", "每月"),
+    (r"@hourly\b", "每小时"),
+    (r"\brunning\b", "运行中"),
+    (r"\bstopped\b", "已停止"),
+    (r"\bunknown\b", "未知"),
+    (r"(\d+)\s*Days?", r"\1 天"),
+    (r"(\d+)\s*Hours?", r"\1 小时"),
+    (r"(\d+)\s*Minutes?", r"\1 分钟"),
+    (r"(\d+)\s*Seconds?", r"\1 秒"),
+    (r"\bGB\b", "GB"),
+)
+
+
+def _tg_localize(text: str) -> str:
+    """把 3X-UI 原生英文推送本地化为中文（仅命中已知报告/状态模板）。"""
+    if not text:
+        return ""
+    if not any(h in text for h in _TG_REPORT_HINTS):
+        return text
+    s = text
+    for en, zh in _TG_LABELS:
+        s = s.replace(en, zh)
+    for pat, rep in _TG_WORDS:
+        s = _re.sub(pat, rep, s)
+    s = _re.sub(r"：[ \t]+", "：", s)
+    return s
+
+
 def _tg_resolve_app(token: str) -> tuple[str, dict, dict]:
     """按 bot token 选择企微应用配置。
 
@@ -694,7 +750,7 @@ async def telegram_bot_api(token: str, method: str, request: Request):
         return {"ok": True, "result": True}
 
     chat_id = str(payload.get("chat_id") or "").strip()
-    text = _tg_strip_html(str(payload.get("text") or ""))
+    text = _tg_localize(_tg_strip_html(str(payload.get("text") or "")))
     if not text:
         return {"ok": False, "error_code": 400, "description": "message text is empty"}
 
