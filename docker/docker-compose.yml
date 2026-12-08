@@ -17,6 +17,9 @@ services:
       - CONFIG_DIR=/config
       - DATA_DIR=/data
       - MANAGE_PORT=8188
+      # 管理面板登录：两项都填才启用（留空=不认证）
+      - PANEL_USER=${PANEL_USER:-}
+      - PANEL_PASS=${PANEL_PASS:-}
     volumes:
       - ${NOTIFY_CONFIG:-/mnt/user/appdata/notify/config}:/config
       # 数据源：全部只读，不写回原容器

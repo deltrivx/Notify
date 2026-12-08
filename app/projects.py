@@ -102,6 +102,14 @@ def _run_custom_sql(path: str, spec: Any) -> str:
     if not rows:
         return "（无数据）"
 
+    # format: text —— 单列直接输出（用于手机端可读的分行文本，不加 "列名: " 前缀）
+    if str(spec.get("format", "")).strip().lower() == "text":
+        out = []
+        for r in rows:
+            s = str(_redact(r[0]))
+            out.append(s[:1000] if len(s) <= 1000 else s[:997] + "...")
+        return "\n".join(out)
+
     title = header if isinstance(header, list) and header else cols
     lines = []
     for r in rows:

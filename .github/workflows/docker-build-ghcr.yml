@@ -38,6 +38,7 @@ jobs:
           python3 tests/test_config_store.py
           python3 tests/test_projects.py
           python3 tests/test_wecom_crypto.py
+          python3 tests/test_panel_auth.py
           bash tests/verify-static.sh
 
   build:

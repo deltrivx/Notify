@@ -47,6 +47,8 @@ docker run -d \
   --network host \
   -e RELAY_HOST=RELAY_HOST \
   -e RELAY_PUSH_TOKEN=*** \
+  -e PANEL_USER=YOUR_USER \
+  -e PANEL_PASS=YOUR_PASSWORD \
   -v /mnt/user/appdata/notify/config:/config \
   -v /mnt/user/appdata/ddns-go/data/.ddns_go_config.yaml:/data/ddns_go_config.yaml:ro \
   -v /mnt/user/appdata/allinssl/data.db:/data/allinssl.db:ro \
@@ -58,6 +60,18 @@ docker run -d \
 ## 配置
 
 见 [docs/configuration.md](docs/configuration.md)。
+
+## 管理面板登录
+
+设置环境变量 `PANEL_USER` 与 `PANEL_PASS`（两者都非空）后，管理面板 `/` 与全部 `/api/*`
+接口启用 HTTP Basic 认证；`/health`、`/cb/{app_name}`（企微回调，自带签名校验）与
+`/notify`（中转推送，自带 relay token）保持放行，不受影响。
+
+```bash
+-e PANEL_USER=admin -e PANEL_PASS='S3cret!'
+```
+
+未设置这两个变量时不启用认证，与旧版本行为一致。
 
 ## 构建
 

@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import threading
@@ -31,6 +32,38 @@ import xui_client
 app = FastAPI(title="Notify")
 
 MANAGE_PORT = int(os.environ.get("MANAGE_PORT", "8188"))
+
+# ── 管理面板登录（HTTP Basic）────────────────────────────────────────────
+# PANEL_USER / PANEL_PASS 任一为空则不启用认证（保持旧行为，向后兼容）。
+PANEL_USER = os.environ.get("PANEL_USER", "").strip()
+PANEL_PASS = os.environ.get("PANEL_PASS", "")
+
+# 免认证路径：健康检查、企微回调（自身有签名/AES 校验）、中转推送（自身有 relay token）
+_AUTH_EXEMPT_PATHS = {"/health", "/notify"}
+_AUTH_EXEMPT_PREFIXES = ("/cb/",)
+
+
+def auth_enabled() -> bool:
+    return bool(PANEL_USER and PANEL_PASS)
+
+
+def auth_exempt(path: str) -> bool:
+    return path in _AUTH_EXEMPT_PATHS or path.startswith(_AUTH_EXEMPT_PREFIXES)
+
+
+def check_basic_auth(header: str) -> bool:
+    """校验 Authorization 头是否为合法的 Basic 凭据（常量时间比较）。"""
+    if not auth_enabled():
+        return True
+    if not header or header[:6].lower() != "basic ":
+        return False
+    try:
+        raw = base64.b64decode(header[6:].strip()).decode("utf-8")
+    except Exception:  # noqa: BLE001
+        return False
+    user, _, pwd = raw.partition(":")
+    return constant_time_eq(user, PANEL_USER) and constant_time_eq(pwd, PANEL_PASS)
+
 
 # 运行中的项目指令服务（热重载用：停止旧的、按新配置重启，不重启容器
 _servers: dict = {}
@@ -183,6 +216,21 @@ def apply_config() -> None:
 
 
 # ────────────────────────── 管理面板 ──────────────────────────
+
+
+@app.middleware("http")
+async def panel_auth_middleware(request: Request, call_next):
+    """管理面板与 /api/* 需 Basic 认证；回调与健康检查放行。"""
+    if not auth_enabled() or auth_exempt(request.url.path):
+        return await call_next(request)
+    if check_basic_auth(request.headers.get("authorization", "")):
+        return await call_next(request)
+    return Response(
+        "需要登录：请提供管理面板用户名与密码。\n",
+        status_code=401,
+        media_type="text/plain; charset=utf-8",
+        headers={"WWW-Authenticate": 'Basic realm="Notify", charset="UTF-8"'},
+    )
 
 
 @app.get("/health")
@@ -354,6 +402,41 @@ async def get_wecom_token(corpid: str, secret: str, proxy: str = "") -> str:
     return token
 
 
+def _record_ddns(text: str) -> None:
+    """把 DDNS-GO webhook 推送的内容落库，供交互查询。"""
+    import re as _re
+    import sqlite3
+    path = os.path.join(os.environ.get("DATA_DIR", "/data"), "ddns.db")
+    conn = sqlite3.connect(path, timeout=5)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ddns_records ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, content TEXT,"
+            " domain TEXT, ip TEXT, result TEXT)"
+        )
+        for col in ("domain", "ip", "result"):
+            try:
+                conn.execute("ALTER TABLE ddns_records ADD COLUMN %s TEXT" % col)
+            except Exception:  # noqa: BLE001
+                pass
+
+        def _g(key):
+            m = _re.search(key + r"\s*[:：]?\s*(\S+)", text, _re.I)
+            return m.group(1).strip() if m else ""
+
+        conn.execute(
+            "INSERT INTO ddns_records (ts, content, domain, ip, result) VALUES (?, ?, ?, ?, ?)",
+            (time.strftime("%Y-%m-%d %H:%M:%S"), text, _g("域名"), _g("IPv6"), _g("结果")),
+        )
+        conn.execute(
+            "DELETE FROM ddns_records WHERE id NOT IN "
+            "(SELECT id FROM ddns_records ORDER BY id DESC LIMIT 200)"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
 async def send_wecom_text(corpid: str, secret: str, agentid: int, touser: str, text: str, proxy: str = "") -> dict:
     token = await get_wecom_token(corpid, secret, proxy)
     base_url = (proxy or "https://qyapi.weixin.qq.com").rstrip("/")
@@ -411,6 +494,32 @@ async def wecom_callback_verify(app_name: str, request: Request):
         return PlainTextResponse(f"decrypt failed: {exc}", status_code=400)
 
 
+def _apply_template(project: dict, text: str) -> str:
+    """Wrap query result into the standard notification style."""
+    if str(project.get("template", "")).strip().lower() not in {"telegram", "std", "wecom"}:
+        return text
+    import datetime as _dt
+
+    src = str(text).splitlines()
+    title = str(project.get("name", "")).strip() or "NOTIFY"
+    body = src
+    if src and src[0].startswith("【") and src[0].endswith("】"):
+        title = src[0][1:-1].strip() or title
+        body = src[1:]
+    try:
+        from zoneinfo import ZoneInfo
+
+        now = _dt.datetime.now(ZoneInfo("Asia/Shanghai"))
+    except Exception:  # noqa: BLE001
+        now = _dt.datetime.now()
+    out = ["【" + title + "】", "----", now.strftime("%Y-%m-%d %H:%M")]
+    for line in body:
+        line = line.strip()
+        if line:
+            out.append("    " + line)
+    return chr(10).join(out)
+
+
 @app.post("/cb/{app_name}")
 async def wecom_callback_message(app_name: str, request: Request):
     """企微接收消息与事件回调（POST 加密 XML）。"""
@@ -461,8 +570,11 @@ async def wecom_callback_message(app_name: str, request: Request):
             if msg_type == "event":
                 if event == "click":
                     cmd = event_key or "help"
-                elif event in ("subscribe", "enter_agent"):
+                elif event == "subscribe":
                     cmd = "help"
+                elif event == "enter_agent":
+                    # 进入应用不再自动回复，仅在订阅时欢迎一次
+                    return
                 else:
                     return
             elif msg_type == "text":
@@ -478,6 +590,8 @@ async def wecom_callback_message(app_name: str, request: Request):
                 out = f"未找到应用 {app_name} 关联的项目实例"
             else:
                 out = projects.run_query(proj, cmd)
+                out = _apply_template(proj, out)
+                print("[notify] reply " + str(cmd) + " -> " + out.replace(chr(10), " | ")[:300], flush=True)
 
             # 异步出站推回企微
             import asyncio
@@ -501,6 +615,13 @@ async def api_notify(request: Request):
         body = {}
 
     target_app = str(body.get("app") or body.get("project") or "").strip()
+    if target_app in ("ddnsgo", "ddns-go") or body.get("persist"):
+        try:
+            _txt = str(body.get("content") or body.get("title") or "").strip()
+            if _txt:
+                _record_ddns(_txt)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[notify] ddns 记录写入失败: {exc}", flush=True)
     title = str(body.get("title", "")).strip()
     content = str(body.get("content", "")).strip()
     importance = str(body.get("importance", "normal")).strip()
@@ -641,7 +762,7 @@ def main() -> None:
 
     apply_config()
     threading.Thread(target=_traffic_scheduler_loop, daemon=True).start()
-    print(f"[notify] 管理面板监听 :{MANAGE_PORT}", flush=True)
+    print(f"[notify] 管理面板监听 :{MANAGE_PORT}（认证：{'开启' if auth_enabled() else '关闭'}）", flush=True)
     uvicorn.run(app, host="0.0.0.0", port=MANAGE_PORT, log_level="info")
 
 
