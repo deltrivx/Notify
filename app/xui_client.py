@@ -39,6 +39,34 @@ def _human_decimal(n: float | int | None) -> str:
 _baseline_lock = threading.Lock()
 
 
+def _host_iface_total(iface: str = "eth0") -> int | None:
+    """读取宿主机网络命名空间 /proc/net/dev 指定网卡累计收发字节，稳定单调、不受容器重启影响。"""
+    target = (iface or "eth0").strip() or "eth0"
+    try:
+        with open("/proc/net/dev", encoding="utf-8") as f:
+            lines = f.read().splitlines()[2:]
+        for line in lines:
+            name, rest = line.split(":", 1)
+            if name.strip() == target:
+                fields = rest.split()
+                return int(fields[0]) + int(fields[8])
+    except Exception:
+        return None
+    return None
+
+
+def _counter_delta(curr_total: int, last_total: int | None) -> int:
+    """计算累计计数器增量：首次初始化计 0；计数器回退（如宿主机重启清零）计 0 并靠上层对齐基准，防止把全量当增量。"""
+    if last_total is None:
+        return 0
+    last_total = int(last_total)
+    if curr_total >= last_total:
+        return curr_total - last_total
+    return 0
+
+
+
+
 def _get_baseline_path() -> str:
     base_dir = config_store.CONFIG_DIR
     if not os.path.exists(base_dir):
@@ -57,10 +85,15 @@ def update_traffic_stats(project: dict) -> dict:
     if not base_url or not token:
         raise ValueError("3X-UI source_path or token not configured")
 
-    res = _request_api(base_url, "panel/api/server/status", token=token)
-    obj = res.get("obj") or {}
-    net = obj.get("netTraffic") or {}
-    curr_total = int(net.get("sent", 0)) + int(net.get("recv", 0))
+    iface = str(project.get("iface") or "eth0").strip() or "eth0"
+    proc_tot = _host_iface_total(iface)
+    if proc_tot is not None:
+        curr_total = proc_tot
+    else:
+        res = _request_api(base_url, "panel/api/server/status", token=token)
+        obj = res.get("obj") or {}
+        net = obj.get("netTraffic") or {}
+        curr_total = int(net.get("sent", 0)) + int(net.get("recv", 0))
 
     now = time.localtime()
     cur_month = time.strftime("%Y-%m", now)
@@ -100,11 +133,8 @@ def update_traffic_stats(project: dict) -> dict:
                 today_used = 0
                 day_str = cur_day
 
-            # 计算增量（防 VPS 重启网卡计数器清零）
-            if curr_total >= last_total:
-                delta = curr_total - last_total
-            else:
-                delta = curr_total
+            # 计算增量（防容器/采样重置与宿主机重启计数器清零导致全量误算）
+            delta = _counter_delta(curr_total, last_total)
 
             month_used += delta
             today_used += delta
@@ -400,9 +430,14 @@ def recalibrate_baseline(project: dict) -> str:
     """将流量基准对齐到当前网卡计数器，本月/今日从当前时刻重新累计，消除切换网络模式或重启引起的跳变。"""
     base_url = project.get("source_path", "").strip()
     token = project.get("token", "").strip()
-    res = _request_api(base_url, "panel/api/server/status", token=token)
-    net = (res.get("obj") or {}).get("netTraffic") or {}
-    curr_total = int(net.get("sent", 0)) + int(net.get("recv", 0))
+    iface = str(project.get("iface") or "eth0").strip() or "eth0"
+    proc_tot = _host_iface_total(iface)
+    if proc_tot is not None:
+        curr_total = proc_tot
+    else:
+        res = _request_api(base_url, "panel/api/server/status", token=token)
+        net = (res.get("obj") or {}).get("netTraffic") or {}
+        curr_total = int(net.get("sent", 0)) + int(net.get("recv", 0))
 
     now = time.localtime()
     data = {
