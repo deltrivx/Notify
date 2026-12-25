@@ -325,7 +325,7 @@ async def api_projects_add(request: Request):
     if old and not tok_raw and old.get("token"):
         project["token"] = old["token"]
     if old:
-        for _k in ("sub_url", "sub_url_general", "enter_agent_card", "report_card", "daily_sys_report", "updater_url", "updater_token"):
+        for _k in ("sub_url", "sub_url_general", "enter_agent_card", "report_card", "daily_sys_report"):
             if _k not in project and old.get(_k) is not None:
                 project[_k] = old[_k]
 
@@ -639,8 +639,6 @@ _CMD_ALIAS = {
     "流量校准": "校准流量", "重置流量基准": "校准流量",
 }
 
-_update_pending: dict[str, dict] = {}
-_update_pending_lock = threading.Lock()
 _last_cmd_seen: dict[tuple, float] = {}
 _cmd_seen_lock = threading.Lock()
 
@@ -664,16 +662,6 @@ def _is_duplicate_cmd(user: str, cmd: str, window_sec: float = 3.0) -> bool:
         return False
 
 
-async def _call_updater(proj: dict, path: str, body: dict, timeout_sec: float) -> dict:
-    updater_url = str((proj or {}).get("updater_url", "")).strip().rstrip("/")
-    updater_token = str((proj or {}).get("updater_token", "")).strip()
-    if not updater_url or not updater_token:
-        raise RuntimeError("项目未配置更新代理（updater_url / updater_token）")
-    async with httpx.AsyncClient(timeout=timeout_sec) as client:
-        r = await client.post(updater_url + path, json=body, headers={"Authorization": f"Bearer {updater_token}"})
-        return r.json()
-
-
 async def _dispatch_callback_reply(
     corpid: str,
     secret: str,
@@ -688,7 +676,7 @@ async def _dispatch_callback_reply(
 ) -> None:
     """异步回调回复统一处理：普通文本、卡片按钮事件、二维码图片、订阅链接、进入应用状态卡。"""
     cmd_clean = _normalize_cmd_alias(cmd or "")
-    if not is_enter and cmd_clean not in ("确认更新", "取消更新"):
+    if not is_enter:
         if _is_duplicate_cmd(from_user, cmd_clean):
             print(f"[notify] 防抖忽略 3 秒内重复指令: {cmd_clean}", flush=True)
             return
@@ -739,64 +727,6 @@ async def _dispatch_callback_reply(
         out_sub = "\n\n".join(parts)
         print("[notify] reply 订阅链接 -> 已发送订阅地址", flush=True)
         await send_wecom_text(corpid, secret, agentid, from_user, out_sub, proxy)
-        return
-
-    if cmd_clean in ("更新3x-ui", "更新面板"):
-        try:
-            vdata = await _call_updater(proj, "/version", {}, 25)
-            if not vdata.get("ok"):
-                await send_wecom_text(corpid, secret, agentid, from_user, f"查询更新失败：{vdata.get('error')}", proxy)
-                return
-            cur = str(vdata.get("current_version"))
-            lat = str(vdata.get("latest_version"))
-            if not vdata.get("update_available"):
-                await send_wecom_text(corpid, secret, agentid, from_user, f"【3X-UI 更新】\n当前已是最新版本（{cur}），无需更新。\n最新版本：{lat}", proxy)
-                return
-            with _update_pending_lock:
-                _update_pending[from_user] = {"version": lat, "expire": time.time() + 60}
-            msg = (
-                "⚠️ 3x-ui 更新确认\n"
-                f"当前版本：{cur}\n目标版本：{lat}\n"
-                "更新期间代理会短暂中断约 10～20 秒，已开启自动备份，失败会自动回滚。\n"
-                "请在 60 秒内发送「确认更新」执行，或发送「取消更新」放弃。"
-            )
-            await send_wecom_text(corpid, secret, agentid, from_user, msg, proxy)
-        except Exception as exc:  # noqa: BLE001
-            await send_wecom_text(corpid, secret, agentid, from_user, f"更新检查异常：{exc}", proxy)
-        return
-
-    if cmd_clean == "确认更新":
-        with _update_pending_lock:
-            pend = _update_pending.pop(from_user, None)
-        if not pend or pend.get("expire", 0) < time.time():
-            await send_wecom_text(corpid, secret, agentid, from_user, "没有待确认的更新任务（或已超过 60 秒），请先发送「更新3x-ui」。", proxy)
-            return
-        target = str(pend["version"])
-        await send_wecom_text(corpid, secret, agentid, from_user, f"开始更新 3x-ui 到 {target}，请稍候（备份、拉镜像、重建与健康检查中）…", proxy)
-        try:
-            res_u = await _call_updater(proj, "/update", {"version": target}, 360)
-        except Exception as exc:  # noqa: BLE001
-            await send_wecom_text(corpid, secret, agentid, from_user, f"更新请求异常：{exc}", proxy)
-            return
-        if res_u.get("ok"):
-            msg = (
-                "✅ 3x-ui 更新完成！\n"
-                f"{res_u.get('from_version')} → {res_u.get('to_version')}\n"
-                f"耗时：{res_u.get('duration_sec')} 秒\n"
-                "面板、订阅与 Xray 已恢复健康运行。"
-            )
-        elif res_u.get("rolled_back"):
-            msg = f"❌ 3x-ui 更新失败（已自动回滚）\n原因：{res_u.get('error')}"
-        else:
-            msg = f"❌ 3x-ui 更新未执行成功\n原因：{res_u.get('error')}"
-        await send_wecom_text(corpid, secret, agentid, from_user, msg, proxy)
-        return
-
-    if cmd_clean == "取消更新":
-        with _update_pending_lock:
-            removed = _update_pending.pop(from_user, None)
-        msg = "已取消本次 3x-ui 更新。" if removed else "当前没有待确认的更新任务。"
-        await send_wecom_text(corpid, secret, agentid, from_user, msg, proxy)
         return
 
     if cmd_clean == "校准流量":
