@@ -470,6 +470,36 @@ def _default_card_buttons() -> list[dict]:
     ]
 
 
+def _split_text_for_wecom(text: str, max_bytes: int = 1900) -> list[str]:
+    """按 UTF-8 字节上限按行分段（尽量让正常报告一条发完）。"""
+    raw = str(text or "")
+    if len(raw.encode("utf-8")) <= max_bytes:
+        return [raw]
+    out: list[str] = []
+    cur = ""
+    for line in raw.splitlines():
+        cand = (cur + "\n" + line) if cur else line
+        if len(cand.encode("utf-8")) > max_bytes:
+            if cur:
+                out.append(cur)
+            while len(line.encode("utf-8")) > max_bytes:
+                part = line.encode("utf-8")[:max_bytes]
+                while True:
+                    try:
+                        s_part = part.decode("utf-8")
+                        break
+                    except UnicodeDecodeError:
+                        part = part[:-1]
+                out.append(s_part)
+                line = line[len(s_part):]
+            cur = line
+        else:
+            cur = cand
+    if cur:
+        out.append(cur)
+    return out or [raw]
+
+
 async def send_wecom_card(
     corpid: str,
     secret: str,
@@ -1002,14 +1032,12 @@ async def telegram_bot_api(token: str, method: str, request: Request):
         return {"ok": False, "error_code": 500, "description": "企业微信应用未配置完整"}
 
     try:
-        proj_tg = _find_project_for_app(app_name)
-        if proj_tg and (proj_tg.get("kind") == "3x-ui" or proj_tg.get("app") == "3x-ui"):
-            # 3X-UI 告警/报告发送为按钮交互卡片，点击卡片按钮可直接查询
-            first_line = text.splitlines()[0].strip() if text.splitlines() else "3X-UI 通知"
-            title = first_line[:30] if first_line else "3X-UI 通知"
-            res = await send_wecom_card(corpid, secret, agentid, to_user, title, text, _default_card_buttons(), proxy)
-        else:
-            res = await send_wecom_text(corpid, secret, agentid, to_user, text, proxy)
+        # 原生播报与告警原文直发纯文本（一条完整消息；仅在超过企微 2000 字节上限时按行分段）
+        chunks = _split_text_for_wecom(text, max_bytes=1900)
+        for i, ch in enumerate(chunks):
+            res = await send_wecom_text(corpid, secret, agentid, to_user, ch, proxy)
+            if res.get("errcode") != 0:
+                break
     except Exception as exc:  # noqa: BLE001
         print(f"[notify] tg->wecom 推送异常: {exc}", flush=True)
         return {"ok": False, "error_code": 502, "description": f"推送企业微信失败: {exc}"}
@@ -1147,7 +1175,8 @@ def _traffic_scheduler_loop() -> None:
                 (p for p in c.get("projects", []) if p.get("kind") == "3x-ui" or p.get("app") == "3x-ui" or p.get("name") in ("3x-ui", "3X-UI")),
                 None,
             )
-            if not p_3xui:
+            if not p_3xui or not p_3xui.get("daily_sys_report"):
+                # 默认关闭 Notify 自制的 VPS 网卡播报，仅使用 3x-ui 原生每日报告（项目显式设 daily_sys_report=true 才开启）
                 continue
 
             # 1. 后台平滑更新流量计数基准
