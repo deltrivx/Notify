@@ -25,8 +25,19 @@ class MockXUIHandler(BaseHTTPRequestHandler):
             body = json.dumps({
                 "success": True,
                 "obj": [
-                    {"remark": "vless-reality", "up": 1024 * 1024 * 100, "down": 1024 * 1024 * 500, "total": 0, "enable": True},
-                    {"remark": "hy2", "up": 1024 * 1024 * 50, "down": 1024 * 1024 * 150, "total": 1024 * 1024 * 1024, "enable": False},
+                    {"remark": "vless-reality", "protocol": "vless", "port": 443, "up": 1024 * 1024 * 100, "down": 1024 * 1024 * 500, "total": 0, "enable": True, "clientStats": [{"email": "u1"}], "settings": '{"clients":[{"id":"secret-uuid-1234"}]}'},
+                    {"remark": "hy2", "protocol": "hysteria2", "port": 8443, "up": 1024 * 1024 * 50, "down": 1024 * 1024 * 150, "total": 1024 * 1024 * 1024, "enable": False, "clientStats": []},
+                ]
+            }).encode("utf-8")
+        elif "panel/api/clients/list" in self.path:
+            body = json.dumps({
+                "success": True,
+                "obj": [
+                    {
+                        "email": "alice", "enable": True, "uuid": "secret-uuid-1234", "password": "top-secret-pw",
+                        "subId": "sub-secret-999", "privateKey": "private-key-xyz",
+                        "traffic": {"up": 1024 * 1024 * 10, "down": 1024 * 1024 * 20, "total": 1024 * 1024 * 1024 * 10, "expiryTime": 0},
+                    }
                 ]
             }).encode("utf-8")
         else:
@@ -95,6 +106,20 @@ class TestXUI(unittest.TestCase):
         self.assertIn("【VPS 系统流量】", out)
         self.assertIn("本月已用", out)
         self.assertIn("2.93 TB", out)
+
+        # 测试 客户端用量（含严格脱敏校验）
+        out = projects.run_query(proj, "客户端用量")
+        self.assertIn("【3X-UI 客户端用量】", out)
+        self.assertIn("alice", out)
+        for leak in ("secret-uuid-1234", "top-secret-pw", "sub-secret-999", "private-key-xyz"):
+            self.assertNotIn(leak, out)
+
+        # 测试 入站详情（含严格脱敏校验）
+        out = projects.run_query(proj, "入站详情")
+        self.assertIn("【3X-UI 入站详情】", out)
+        self.assertIn("vless :443", out)
+        self.assertIn("停用", out)
+        self.assertNotIn("secret-uuid-1234", out)
 
 
 if __name__ == "__main__":

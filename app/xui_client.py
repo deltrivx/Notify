@@ -199,10 +199,14 @@ def query_3xui(project: dict, command: str) -> str:
     if cmd in ("help", "帮助", "?"):
         return (
             "【3X-UI 可用指令】\n"
-            "• 状态 — 面板运行状态\n"
-            "• 流量 — 各入站代理流量\n"
-            "• 系统流量 — VPS 网卡总流量/套餐余量\n"
-            "• 面板 — 版本与入站数\n"
+            "• 状态 — 面板与 Xray 运行状态\n"
+            "• 面板 — 版本与入站数量\n"
+            "• 流量 — 各入站流量用量\n"
+            "• 系统流量 — VPS 网卡套餐流量\n"
+            "• 客户端用量 — 各账号用量/配额/到期\n"
+            "• 入站详情 — 协议端口与启用状态\n"
+            "• 二维码 — 发送订阅二维码图片\n"
+            "• 订阅链接 — 发送订阅链接文本\n"
             "• help — 本帮助"
         )
 
@@ -264,6 +268,50 @@ def query_3xui(project: dict, command: str) -> str:
 
         if cmd in ("系统流量", "sys", "vps流量", "systraffic"):
             return get_sys_traffic_report(project)
+
+        if cmd in ("客户端用量", "用户用量", "账号用量", "clients"):
+            res = _request_api(base_url, "panel/api/clients/list", token=token)
+            clients = res.get("obj") or []
+            if not clients:
+                return "【3X-UI 客户端用量】\n暂无客户端记录"
+            lines = ["【3X-UI 客户端用量】"]
+            for c in clients[:50]:
+                # 严格白名单：绝不输出 uuid/password/privateKey/subId 等凭据字段
+                name = str(c.get("email") or c.get("comment") or "(未命名)")[:40]
+                en = bool(c.get("enable", True))
+                tr = c.get("traffic") if isinstance(c.get("traffic"), dict) else {}
+                up = int(tr.get("up") or 0)
+                dn = int(tr.get("down") or 0)
+                tot = int(tr.get("total") or c.get("totalGB") or 0)
+                exp_ms = int(tr.get("expiryTime") or c.get("expiryTime") or 0)
+                used_str = f"{_human_size(up + dn)}"
+                cap_str = f"{_human_size(tot)}" if tot > 0 else "不限"
+                if exp_ms > 0:
+                    exp_str = time.strftime("%Y-%m-%d", time.localtime(exp_ms / 1000))
+                else:
+                    exp_str = "永久/未开始"
+                lines.append(f"◆ {name}（{'启用' if en else '停用'}）")
+                lines.append(f"  已用 {used_str} / {cap_str}（↑{_human_size(up)} ↓{_human_size(dn)}）")
+                lines.append(f"  到期 {exp_str}")
+            return "\n".join(lines)
+
+        if cmd in ("入站详情", "节点详情", "inbound"):
+            res = _request_api(base_url, "panel/api/inbounds/list", token=token)
+            inbounds = res.get("obj") or []
+            if not inbounds:
+                return "【3X-UI 入站详情】\n暂无入站"
+            lines = ["【3X-UI 入站详情】"]
+            for i, ib in enumerate(inbounds[:50], 1):
+                # 严格白名单：只读取展示字段，不读取 settings/streamSettings
+                name = str(ib.get("remark") or f"inbound-{ib.get('id', i)}")[:40]
+                proto = str(ib.get("protocol") or "?")
+                port = int(ib.get("port") or 0)
+                en = bool(ib.get("enable", True))
+                cs = ib.get("clientStats")
+                ncli = len(cs) if isinstance(cs, list) else 0
+                lines.append(f"{i}. {name}")
+                lines.append(f"   {proto} :{port} · {'启用' if en else '停用'} · 客户端 {ncli} 个")
+            return "\n".join(lines)
 
         if cmd in ("更新", "检测更新", "update"):
             return "【3X-UI 更新】已由 VPS 定时任务自动维护，无需手动触发。"

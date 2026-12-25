@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import base64
 import html as _html
+import io
 import json
 import os
 import re as _re
 import threading
 import time
 import urllib.parse
+import uuid
 import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -454,6 +456,213 @@ async def send_wecom_text(corpid: str, secret: str, agentid: int, touser: str, t
         return resp.json()
 
 
+# ── 企业微信富交互：按钮交互卡片 / 图片消息 / 卡片更新 ──────────────────────
+def _default_card_buttons() -> list[dict]:
+    """默认按钮（key 对应 xui_client 支持的查询指令）。"""
+    return [
+        {"text": "查流量", "style": 1, "key": "流量"},
+        {"text": "客户端", "style": 1, "key": "客户端用量"},
+        {"text": "二维码", "style": 2, "key": "二维码"},
+    ]
+
+
+async def send_wecom_card(
+    corpid: str,
+    secret: str,
+    agentid: int,
+    touser: str,
+    title: str,
+    body_text: str,
+    buttons: list[dict] | None = None,
+    proxy: str = "",
+    source_desc: str = "3X-UI",
+    also_full_text: bool = True,
+) -> dict:
+    """发送按钮交互型模板卡片（button_interaction）。失败自动回退纯文本，保证消息不丢。"""
+    body_clean = str(body_text or "").strip()
+    # sub_title_text 官方建议不超过 112 字
+    summary = body_clean if len(body_clean) <= 108 else body_clean[:106] + "…"
+    card: dict = {
+        "card_type": "button_interaction",
+        "source": {"desc": source_desc, "desc_color": 1},
+        "main_title": {"title": str(title or "3X-UI 通知")[:32]},
+        "task_id": f"t{int(time.time())}{uuid.uuid4().hex[:10]}",
+        "button_list": (buttons if buttons is not None else _default_card_buttons())[:6],
+    }
+    if summary:
+        card["sub_title_text"] = summary
+    elif card["main_title"].get("title"):
+        pass
+
+    payload = {
+        "touser": touser,
+        "msgtype": "template_card",
+        "agentid": agentid,
+        "template_card": card,
+    }
+    res: dict = {}
+    try:
+        token = await get_wecom_token(corpid, secret, proxy)
+        base_url = (proxy or "https://qyapi.weixin.qq.com").rstrip("/")
+        url = f"{base_url}/cgi-bin/message/send?access_token={token}"
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(url, json=payload)
+            res = resp.json()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[notify] 卡片发送异常，回退纯文本: {exc}", flush=True)
+        res = {"errcode": -1, "errmsg": str(exc)}
+
+    if res.get("errcode") != 0:
+        print(f"[notify] 卡片发送失败回退纯文本: {res}", flush=True)
+        return await send_wecom_text(corpid, secret, agentid, touser, body_clean or str(title), proxy)
+
+    # 卡片正文为摘要时，补发完整详情文本（不改变按钮卡片的可读性）
+    if also_full_text and body_clean and len(body_clean) > 108:
+        await send_wecom_text(corpid, secret, agentid, touser, body_clean, proxy)
+    return res
+
+
+async def update_wecom_card_button(
+    corpid: str,
+    secret: str,
+    agentid: int,
+    touser: str,
+    response_code: str,
+    replace_name: str = "已处理 ✓",
+    proxy: str = "",
+) -> dict:
+    """用回调 ResponseCode 将卡片按钮更新为不可点击/提示文案（一次性 code）。"""
+    if not response_code:
+        return {"errcode": -1, "errmsg": "no response_code"}
+    token = await get_wecom_token(corpid, secret, proxy)
+    base_url = (proxy or "https://qyapi.weixin.qq.com").rstrip("/")
+    url = f"{base_url}/cgi-bin/message/update_template_card?access_token={token}"
+    payload: dict = {
+        "agentid": agentid,
+        "response_code": response_code,
+        "button": {"replace_name": str(replace_name)[:16]},
+    }
+    if touser and touser != "@all":
+        payload["userids"] = [touser]
+        payload["atall"] = 0
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(url, json=payload)
+        return resp.json()
+
+
+async def send_wecom_image_bytes(
+    corpid: str,
+    secret: str,
+    agentid: int,
+    touser: str,
+    png_bytes: bytes,
+    filename: str = "qr.png",
+    proxy: str = "",
+) -> dict:
+    """上传临时图片素材并发送图片消息。"""
+    token = await get_wecom_token(corpid, secret, proxy)
+    base_url = (proxy or "https://qyapi.weixin.qq.com").rstrip("/")
+    upload_url = f"{base_url}/cgi-bin/media/upload?access_token={token}&type=image"
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        up = await client.post(
+            upload_url,
+            files={"media": (filename, png_bytes, "image/png")},
+        )
+        up_data = up.json()
+    mid = up_data.get("media_id")
+    if up_data.get("errcode", 0) != 0 or not mid:
+        raise RuntimeError(f"图片素材上传失败: {up_data}")
+
+    payload = {
+        "touser": touser,
+        "msgtype": "image",
+        "agentid": agentid,
+        "image": {"media_id": mid},
+    }
+    url = f"{base_url}/cgi-bin/message/send?access_token={token}"
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(url, json=payload)
+        return resp.json()
+
+
+def make_qr_png_bytes(content: str) -> bytes:
+    """使用纯 Python segno 本地生成二维码 PNG，不上传任何外部二维码服务。"""
+    import segno
+
+    qr = segno.make(content, error="m")
+    buf = io.BytesIO()
+    qr.save(buf, kind="png", scale=8, border=4)
+    return buf.getvalue()
+
+
+async def _dispatch_callback_reply(
+    corpid: str,
+    secret: str,
+    agentid: int,
+    from_user: str,
+    proxy: str,
+    proj: dict,
+    cmd: str,
+    response_code: str = "",
+    is_card_event: bool = False,
+    is_enter: bool = False,
+) -> None:
+    """异步回调回复统一处理：普通文本、卡片按钮事件、二维码图片、订阅链接、进入应用状态卡。"""
+    cmd_clean = (cmd or "").strip()
+    # 原卡片先反馈按钮状态（不阻断结果推送）
+    if response_code:
+        try:
+            ur = await update_wecom_card_button(corpid, secret, agentid, from_user, response_code, "已响应 ✓", proxy)
+            if ur.get("errcode") != 0:
+                print(f"[notify] 更新卡片按钮返回: {ur}", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[notify] 更新卡片按钮异常: {exc}", flush=True)
+
+    if cmd_clean in ("二维码", "订阅二维码", "qr", "QR"):
+        sub_url = str((proj or {}).get("sub_url", "")).strip()
+        if not sub_url:
+            await send_wecom_text(corpid, secret, agentid, from_user, "未配置订阅链接（项目 sub_url）。", proxy)
+            return
+        try:
+            png = make_qr_png_bytes(sub_url)
+            ir = await send_wecom_image_bytes(corpid, secret, agentid, from_user, png, "3xui-sub-qr.png", proxy)
+            print(f"[notify] 二维码发送结果: {ir}", flush=True)
+            await send_wecom_text(corpid, secret, agentid, from_user, "↑ 订阅二维码（适用于 Clash/Mihomo 类客户端扫码添加订阅）", proxy)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[notify] 二维码发送失败回退文本: {exc}", flush=True)
+            await send_wecom_text(corpid, secret, agentid, from_user, f"二维码生成/发送失败，备用订阅链接：\n{sub_url}", proxy)
+        return
+
+    if cmd_clean in ("订阅链接", "sub", "订阅"):
+        sub_url = str((proj or {}).get("sub_url", "")).strip()
+        sub_general = str((proj or {}).get("sub_url_general", "")).strip()
+        if not sub_url and not sub_general:
+            await send_wecom_text(corpid, secret, agentid, from_user, "未配置订阅链接（项目 sub_url）。", proxy)
+            return
+        parts = ["【3X-UI 订阅地址】"]
+        if sub_url:
+            parts.append(f"Clash / Mihomo / OpenClash 专用：\n{sub_url}")
+        if sub_general:
+            parts.append(f"通用 base64（v2rayNG 等，勿填 Clash）：\n{sub_general}")
+        out_sub = "\n\n".join(parts)
+        print("[notify] reply 订阅链接 -> 已发送订阅地址", flush=True)
+        await send_wecom_text(corpid, secret, agentid, from_user, out_sub, proxy)
+        return
+
+    if not proj:
+        out = "未找到关联的项目实例"
+    else:
+        out = projects.run_query(proj, cmd_clean or "帮助")
+        out = _apply_template(proj, out)
+    print("[notify] reply " + str(cmd_clean) + " -> " + out.replace(chr(10), " | ")[:240], flush=True)
+
+    if is_enter or (is_card_event and len(out) <= 108 and out.startswith("【3X-UI 状态】")):
+        title = "3X-UI 运行概览" if is_enter else cmd_clean[:30]
+        await send_wecom_card(corpid, secret, agentid, from_user, title, out, _default_card_buttons(), proxy, also_full_text=False)
+    else:
+        await send_wecom_text(corpid, secret, agentid, from_user, out, proxy)
+
+
 def _find_app_config(app_name: str) -> dict:
     c = cfg()
     return c.get("global", {}).get("wecom", {}).get("apps", {}).get(app_name, {})
@@ -566,17 +775,29 @@ async def wecom_callback_message(app_name: str, request: Request):
             from_user = (mroot.findtext("FromUserName") or "").strip()
             msg_type = (mroot.findtext("MsgType") or "").strip()
             content = (mroot.findtext("Content") or "").strip()
-            event = (mroot.findtext("Event") or "").strip()
+            event = (mroot.findtext("Event") or "").strip().lower()
             event_key = (mroot.findtext("EventKey") or "").strip()
+            response_code = (mroot.findtext("ResponseCode") or "").strip()
+
+            proj = _find_project_for_app(app_name)
+            is_card_event = False
+            is_enter = False
 
             if msg_type == "event":
                 if event == "click":
-                    cmd = event_key or "help"
+                    cmd = event_key or "帮助"
+                elif event == "template_card_event":
+                    cmd = event_key or "帮助"
+                    is_card_event = True
                 elif event == "subscribe":
-                    cmd = "help"
+                    cmd = "帮助"
                 elif event == "enter_agent":
-                    # 进入应用不再自动回复，仅在订阅时欢迎一次
-                    return
+                    # 项目配置 enter_agent_card=true 时进入应用推送状态卡片，否则保持安静
+                    if proj and proj.get("enter_agent_card"):
+                        is_enter = True
+                        cmd = "状态"
+                    else:
+                        return
                 else:
                     return
             elif msg_type == "text":
@@ -587,17 +808,12 @@ async def wecom_callback_message(app_name: str, request: Request):
             if not from_user:
                 return
 
-            proj = _find_project_for_app(app_name)
-            if not proj:
-                out = f"未找到应用 {app_name} 关联的项目实例"
-            else:
-                out = projects.run_query(proj, cmd)
-                out = _apply_template(proj, out)
-                print("[notify] reply " + str(cmd) + " -> " + out.replace(chr(10), " | ")[:300], flush=True)
-
-            # 异步出站推回企微
+            # 异步出站推回企微（支持卡片更新与富媒体）
             import asyncio
-            asyncio.run(send_wecom_text(corpid, secret, agentid, from_user, out, proxy))
+            asyncio.run(_dispatch_callback_reply(
+                corpid, secret, agentid, from_user, proxy, proj, cmd,
+                response_code=response_code, is_card_event=is_card_event, is_enter=is_enter,
+            ))
         except Exception as exc:
             print(f"[notify] callback process error: {exc}", flush=True)
 
@@ -782,7 +998,14 @@ async def telegram_bot_api(token: str, method: str, request: Request):
         return {"ok": False, "error_code": 500, "description": "企业微信应用未配置完整"}
 
     try:
-        res = await send_wecom_text(corpid, secret, agentid, to_user, text, proxy)
+        proj_tg = _find_project_for_app(app_name)
+        if proj_tg and (proj_tg.get("kind") == "3x-ui" or proj_tg.get("app") == "3x-ui"):
+            # 3X-UI 告警/报告发送为按钮交互卡片，点击卡片按钮可直接查询
+            first_line = text.splitlines()[0].strip() if text.splitlines() else "3X-UI 通知"
+            title = first_line[:30] if first_line else "3X-UI 通知"
+            res = await send_wecom_card(corpid, secret, agentid, to_user, title, text, _default_card_buttons(), proxy)
+        else:
+            res = await send_wecom_text(corpid, secret, agentid, to_user, text, proxy)
     except Exception as exc:  # noqa: BLE001
         print(f"[notify] tg->wecom 推送异常: {exc}", flush=True)
         return {"ok": False, "error_code": 502, "description": f"推送企业微信失败: {exc}"}
@@ -916,7 +1139,10 @@ def _traffic_scheduler_loop() -> None:
         try:
             time.sleep(30)
             c = cfg()
-            p_3xui = next((p for p in c.get("projects", []) if p.get("name") == "3x-ui"), None)
+            p_3xui = next(
+                (p for p in c.get("projects", []) if p.get("kind") == "3x-ui" or p.get("app") == "3x-ui" or p.get("name") in ("3x-ui", "3X-UI")),
+                None,
+            )
             if not p_3xui:
                 continue
 
@@ -950,7 +1176,12 @@ def _traffic_scheduler_loop() -> None:
                 if corpid and sec_val and agentid:
                     report_text = xui_client.get_sys_traffic_report(p_3xui)
                     import asyncio
-                    res = asyncio.run(send_wecom_text(corpid, sec_val, agentid, admins, report_text, proxy))
+                    daily_btns = [
+                        {"text": "系统流量", "style": 1, "key": "系统流量"},
+                        {"text": "入站详情", "style": 1, "key": "入站详情"},
+                        {"text": "查流量", "style": 1, "key": "流量"},
+                    ]
+                    res = asyncio.run(send_wecom_card(corpid, sec_val, agentid, admins, f"VPS 流量播报 {today_str}", report_text, daily_btns, proxy))
                     if res.get("errcode") == 0:
                         _last_daily_push_date = today_str
                         _daily_push_fail_count = 0

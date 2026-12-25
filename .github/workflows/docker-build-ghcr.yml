@@ -39,6 +39,8 @@ jobs:
           python3 tests/test_projects.py
           python3 tests/test_wecom_crypto.py
           python3 tests/test_panel_auth.py
+          python3 tests/test_xui.py
+          python3 tests/test_qr.py
           bash tests/verify-static.sh
 
   build:
