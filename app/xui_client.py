@@ -210,8 +210,14 @@ def query_3xui(project: dict, command: str) -> str:
             "• Clash二维码 — Clash 订阅二维码\n"
             "• 通用二维码 — 通用 base64 订阅二维码\n"
             "• 订阅链接 — 发送订阅链接文本\n"
+            "• 检查更新 — 检查 3x-ui 新版本\n"
+            "• 更新3x-ui — 在线更新面板（需二次确认）\n"
+            "• 校准流量 — 重新对齐网卡流量基准\n"
             "• help — 本帮助"
         )
+
+    if cmd in ("检查更新", "更新检查", "checkupdate", "版本检查"):
+        return get_update_status_text(project)
 
     base_url = project.get("source_path", "").strip()
     if not base_url or "RELAY_HOST" in base_url:
@@ -388,3 +394,78 @@ def query_3xui(project: dict, command: str) -> str:
 
     except Exception as exc:
         return f"查询 3X-UI 失败: {exc}"
+
+
+def recalibrate_baseline(project: dict) -> str:
+    """将流量基准对齐到当前网卡计数器，本月/今日从当前时刻重新累计，消除切换网络模式或重启引起的跳变。"""
+    base_url = project.get("source_path", "").strip()
+    token = project.get("token", "").strip()
+    res = _request_api(base_url, "panel/api/server/status", token=token)
+    net = (res.get("obj") or {}).get("netTraffic") or {}
+    curr_total = int(net.get("sent", 0)) + int(net.get("recv", 0))
+
+    now = time.localtime()
+    data = {
+        "month_str": time.strftime("%Y-%m", now),
+        "month_used": 0,
+        "day_str": time.strftime("%Y-%m-%d", now),
+        "today_used": 0,
+        "last_total": curr_total,
+        "updated_at": int(time.time()),
+    }
+    b_path = _get_baseline_path()
+    os.makedirs(os.path.dirname(b_path), exist_ok=True)
+    tmp = b_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, b_path)
+
+    quota_tb = float(project.get("monthly_quota_tb") or 2.93)
+    return (
+        "【流量基准已校准】\n"
+        "网卡计数已对齐当前值，本月与今日流量从当前时刻重新累计。\n"
+        f"当前套餐上限：{quota_tb:.2f} TB"
+    )
+
+
+def get_update_status_text(project: dict) -> str:
+    """通过宿主机安全更新代理对比当前 compose 版本与 GitHub 最新 Release。"""
+    updater_url = str(project.get("updater_url", "")).strip().rstrip("/")
+    updater_token = str(project.get("updater_token", "")).strip()
+    if updater_url and updater_token:
+        req = urllib.request.Request(
+            updater_url + "/version",
+            data=b"{}",
+            method="POST",
+            headers={"Authorization": f"Bearer {updater_token}", "Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=20) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        if not d.get("ok"):
+            raise RuntimeError(str(d.get("error") or "更新代理返回异常"))
+        cur = str(d.get("current_version") or "?")
+        lat = str(d.get("latest_version") or "?")
+        avail = bool(d.get("update_available"))
+    else:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/MHSanaei/3x-ui/releases/latest",
+            headers={"Accept": "application/vnd.github+json", "User-Agent": "notify"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as r:
+            d = json.loads(r.read().decode("utf-8"))
+        lat = str(d.get("tag_name") or "?")
+        base_url = project.get("source_path", "").strip()
+        token = project.get("token", "").strip()
+        st = _request_api(base_url, "panel/api/server/status", token=token).get("obj") or {}
+        pv = str(st.get("panelVersion") or "?")
+        cur = pv if pv.startswith("v") else f"v{pv}"
+        avail = (cur != lat)
+
+    status_line = "🆕 有新版本可更新" if avail else "✅ 已是最新版本"
+    lines = ["【3X-UI 版本检查】", f"当前版本：{cur}", f"最新版本：{lat}", f"状态：{status_line}"]
+    if avail:
+        lines.append("提示：发送「更新3x-ui」升级（60 秒内二次确认后执行，自动备份、失败回滚）")
+    else:
+        lines.append("提示：有新版本时可发送「更新3x-ui」升级")
+    return "\n".join(lines)

@@ -41,6 +41,7 @@ jobs:
           python3 tests/test_panel_auth.py
           python3 tests/test_xui.py
           python3 tests/test_qr.py
+          python3 tests/test_alias.py
           bash tests/verify-static.sh
 
   build:
