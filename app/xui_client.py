@@ -202,10 +202,13 @@ def query_3xui(project: dict, command: str) -> str:
             "• 状态 — 面板与 Xray 运行状态\n"
             "• 面板 — 版本与入站数量\n"
             "• 流量 — 各入站流量用量\n"
+            "• 流量排行 — 各入站按已用流量排序\n"
             "• 系统流量 — VPS 网卡套餐流量\n"
             "• 客户端用量 — 各账号用量/配额/到期\n"
+            "• 在线活动 — 账号在线状态与最近上线\n"
             "• 入站详情 — 协议端口与启用状态\n"
-            "• 二维码 — 发送订阅二维码图片\n"
+            "• Clash二维码 — Clash 订阅二维码\n"
+            "• 通用二维码 — 通用 base64 订阅二维码\n"
             "• 订阅链接 — 发送订阅链接文本\n"
             "• help — 本帮助"
         )
@@ -268,6 +271,71 @@ def query_3xui(project: dict, command: str) -> str:
 
         if cmd in ("系统流量", "sys", "vps流量", "systraffic"):
             return get_sys_traffic_report(project)
+
+        if cmd in ("流量排行", "排行", "rank"):
+            res = _request_api(base_url, "panel/api/inbounds/list", token=token)
+            inbounds = res.get("obj") or []
+            rows = []
+            for ib in inbounds:
+                # 白名单字段
+                name = str(ib.get("remark") or ib.get("tag") or "?")[:40]
+                up = int(ib.get("up") or 0)
+                dn = int(ib.get("down") or 0)
+                en = bool(ib.get("enable", True))
+                rows.append((up + dn, up, dn, name, en))
+            rows.sort(key=lambda x: x[0], reverse=True)
+            if not rows:
+                return "【3X-UI 流量排行】\n暂无入站数据"
+            lines = ["【3X-UI 流量排行】（按累计已用排序）"]
+            for i, (used, up, dn, name, en) in enumerate(rows[:15], 1):
+                lines.append(f"{i}. {name}" + ("" if en else " [停用]"))
+                lines.append(f"   合计 {_human_size(used)}（↑{_human_size(up)} ↓{_human_size(dn)}）")
+            return "\n".join(lines)
+
+        if cmd in ("在线活动", "在线与最近活动", "最近活动", "online"):
+            # 最后上线时间映射（email -> ms 时间戳）
+            last_map = {}
+            try:
+                lres = _request_api(base_url, "panel/api/clients/lastOnline", token=token, method="POST", data={})
+                obj = lres.get("obj")
+                if isinstance(obj, dict):
+                    last_map = obj
+            except Exception:
+                last_map = {}
+
+            cres = _request_api(base_url, "panel/api/clients/list", token=token)
+            clients = cres.get("obj") or []
+            entries = []
+            seen = set()
+            now_ms = int(time.time() * 1000)
+            for c in clients:
+                email = str(c.get("email") or "(未命名)")[:40]
+                seen.add(email)
+                en = bool(c.get("enable", True))
+                tr = c.get("traffic") if isinstance(c.get("traffic"), dict) else {}
+                ts = int(last_map.get(c.get("email")) or tr.get("lastOnline") or 0)
+                entries.append((ts, email, en))
+            for k, v in last_map.items():
+                em = str(k)[:40]
+                if em not in seen:
+                    try:
+                        entries.append((int(v or 0), em, True))
+                    except Exception:
+                        pass
+            if not entries:
+                return "【3X-UI 在线活动】\n暂无客户端活动记录"
+
+            def _ts(e):
+                return e[0]
+            entries.sort(key=_ts, reverse=True)
+            lines = ["【3X-UI 在线活动】（5 分钟内有活动视为在线）"]
+            for ts, email, en in entries[:30]:
+                online = ts > 0 and (now_ms - ts) <= 5 * 60 * 1000
+                tag = "🟢 在线" if online else "⚪ 离线"
+                tstr = time.strftime("%m-%d %H:%M", time.localtime(ts / 1000)) if ts > 0 else "无上线记录"
+                en_str = "" if en else "（已停用）"
+                lines.append(f"{tag} {email}{en_str} · 最近 {tstr}")
+            return "\n".join(lines)
 
         if cmd in ("客户端用量", "用户用量", "账号用量", "clients"):
             res = _request_api(base_url, "panel/api/clients/list", token=token)

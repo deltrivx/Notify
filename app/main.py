@@ -325,7 +325,7 @@ async def api_projects_add(request: Request):
     if old and not tok_raw and old.get("token"):
         project["token"] = old["token"]
     if old:
-        for _k in ("sub_url", "sub_url_general", "enter_agent_card"):
+        for _k in ("sub_url", "sub_url_general", "enter_agent_card", "report_card", "daily_sys_report"):
             if _k not in project and old.get(_k) is not None:
                 project[_k] = old[_k]
 
@@ -652,16 +652,25 @@ async def _dispatch_callback_reply(
         except Exception as exc:  # noqa: BLE001
             print(f"[notify] 更新卡片按钮异常: {exc}", flush=True)
 
-    if cmd_clean in ("二维码", "订阅二维码", "qr", "QR"):
-        sub_url = str((proj or {}).get("sub_url", "")).strip()
+    is_clash_qr = cmd_clean in ("二维码", "Clash二维码", "Clash码", "订阅二维码", "qr", "QR")
+    is_gen_qr = cmd_clean in ("通用二维码", "通用码", "general-qr")
+    if is_clash_qr or is_gen_qr:
+        if is_clash_qr:
+            sub_url = str((proj or {}).get("sub_url", "")).strip()
+            caption = "↑ Clash / Mihomo 订阅二维码（适用 Clash Verge、Stash、OpenClash 等）"
+            fname = "clash-sub-qr.png"
+        else:
+            sub_url = str((proj or {}).get("sub_url_general", "")).strip() or str((proj or {}).get("sub_url", "")).strip()
+            caption = "↑ 通用 base64 订阅二维码（适用 v2rayNG 等；纯 Clash 客户端请扫 Clash 码）"
+            fname = "general-sub-qr.png"
         if not sub_url:
             await send_wecom_text(corpid, secret, agentid, from_user, "未配置订阅链接（项目 sub_url）。", proxy)
             return
         try:
             png = make_qr_png_bytes(sub_url)
-            ir = await send_wecom_image_bytes(corpid, secret, agentid, from_user, png, "3xui-sub-qr.png", proxy)
-            print(f"[notify] 二维码发送结果: {ir}", flush=True)
-            await send_wecom_text(corpid, secret, agentid, from_user, "↑ 订阅二维码（适用于 Clash/Mihomo 类客户端扫码添加订阅）", proxy)
+            ir = await send_wecom_image_bytes(corpid, secret, agentid, from_user, png, fname, proxy)
+            print(f"[notify] {'Clash' if is_clash_qr else '通用'}二维码发送结果: {ir}", flush=True)
+            await send_wecom_text(corpid, secret, agentid, from_user, caption, proxy)
         except Exception as exc:  # noqa: BLE001
             print(f"[notify] 二维码发送失败回退文本: {exc}", flush=True)
             await send_wecom_text(corpid, secret, agentid, from_user, f"二维码生成/发送失败，备用订阅链接：\n{sub_url}", proxy)
@@ -1038,6 +1047,16 @@ async def telegram_bot_api(token: str, method: str, request: Request):
             res = await send_wecom_text(corpid, secret, agentid, to_user, ch, proxy)
             if res.get("errcode") != 0:
                 break
+        # B5 可选开关：report_card=true 时，原生报告文本之外额外附一张快捷查询卡片（默认关闭）
+        proj_rep = _find_project_for_app(app_name)
+        if proj_rep.get("report_card") and ("定时报告" in text or "Scheduled Reports" in text):
+            try:
+                await send_wecom_card(
+                    corpid, secret, agentid, to_user, "报告快捷查询",
+                    "点击查看实时流量、客户端与订阅码", _default_card_buttons(), proxy, also_full_text=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[notify] 报告附加卡片失败（原生文本已发）: {exc}", flush=True)
     except Exception as exc:  # noqa: BLE001
         print(f"[notify] tg->wecom 推送异常: {exc}", flush=True)
         return {"ok": False, "error_code": 502, "description": f"推送企业微信失败: {exc}"}

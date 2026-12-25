@@ -4,6 +4,7 @@ import os
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
@@ -13,6 +14,19 @@ import projects, xui_client  # noqa: E402
 class MockXUIHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
+
+    def do_POST(self):
+        if "panel/api/clients/lastOnline" in self.path:
+            _ = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            body = json.dumps({"success": True, "obj": {"alice": int(time.time() * 1000)}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
 
     def do_GET(self):
         if "panel/api/server/status" in self.path:
@@ -123,6 +137,19 @@ class TestXUI(unittest.TestCase):
         self.assertIn("vless :443", out)
         self.assertIn("停用", out)
         self.assertNotIn("secret-uuid-1234", out)
+
+        # 测试 流量排行（应排序正确且无敏感字段）
+        out = projects.run_query(proj, "流量排行")
+        self.assertIn("【3X-UI 流量排行】", out)
+        self.assertLess(out.index("vless-reality"), out.index("hy2"))
+        self.assertNotIn("secret-uuid-1234", out)
+
+        # 测试 在线活动（含 lastOnline 映射且无敏感字段）
+        out = projects.run_query(proj, "在线活动")
+        self.assertIn("【3X-UI 在线活动】", out)
+        self.assertIn("alice", out)
+        for leak in ("secret-uuid-1234", "top-secret-pw", "sub-secret-999"):
+            self.assertNotIn(leak, out)
 
 
 if __name__ == "__main__":
