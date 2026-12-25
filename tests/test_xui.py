@@ -1,10 +1,13 @@
 """3X-UI 模块测试。"""
 import json
+import os
+import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import threading
 import unittest
 
-from app import projects, xui_client
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app"))
+import projects, xui_client  # noqa: E402
 
 
 class MockXUIHandler(BaseHTTPRequestHandler):
