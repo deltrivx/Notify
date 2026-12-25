@@ -324,6 +324,10 @@ async def api_projects_add(request: Request):
     old = next((p for p in c.get("projects", []) if p.get("name") == name), None)
     if old and not tok_raw and old.get("token"):
         project["token"] = old["token"]
+    if old:
+        for _k in ("sub_url", "sub_url_general", "enter_agent_card"):
+            if _k not in project and old.get(_k) is not None:
+                project[_k] = old[_k]
 
     config_store.upsert_project(c, project)
     config_store.save(c)
